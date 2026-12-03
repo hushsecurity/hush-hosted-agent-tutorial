@@ -65,6 +65,10 @@ spec:
               value: {{ .Chart.Version | quote }}
             - name: SETUP_INTERNAL
               value: {{ printf "http://%s:%v" (include "tutorial.componentName" (list . "setup")) .Values.setup.port | quote }}
+            {{- if .Values.agent.presence.enabled }}
+            - name: AGENT_PRESENCE
+              value: "true"
+            {{- end }}
             {{- with .Values.agent.basicAuth.existingSecret }}
             - name: BASIC_AUTH_USERNAME
               valueFrom:

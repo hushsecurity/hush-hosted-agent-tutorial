@@ -52,6 +52,12 @@ agent:
   #   kubectl rollout restart -n <namespace> deploy/hush-hosted-agent-tutorial-agent
   basicAuth:
     existingSecret: ""
+  # For a page several people share: whenever another browser used the
+  # tutorial in the last 15 minutes, the page says so at its top, with how
+  # long ago and the first name it's signed in to the assistant as. Leave it
+  # off for a tutorial you go through alone.
+  presence:
+    enabled: false
   resources:
     requests: {cpu: 10m, memory: 64Mi}
     limits: {memory: 256Mi}

@@ -59,6 +59,8 @@ async def test_the_page_is_served(tmp_path):
         resp = await client.get("/")
     assert resp.status_code == 200
     assert "Hosted Agent Tutorial" in resp.text
+    # Shown only once the agent tells of others on a shared page.
+    assert '<div class="presence" id="presence" role="status" hidden>' in resp.text
 
 
 async def test_setup_shows_what_to_enter_in_hush(tmp_path):

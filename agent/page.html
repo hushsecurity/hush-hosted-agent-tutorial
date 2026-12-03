@@ -57,6 +57,9 @@
   .logo svg { width: 100%; height: 100%; display: block; }
   .product { font-weight: 600; color: var(--ink); padding-left: 16px; border-left: 1px solid var(--line); }
   #start-over { margin-left: auto; }
+  /* On a page several people share: someone else is using the tutorial. */
+  .presence { background: var(--note-soft); color: var(--note); border-bottom: 1px solid var(--line); font-size: 14px; }
+  .presence .wrap { padding-block: 8px; }
   .steps-done { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; }
 
   nav.steps { border-bottom: 1px solid var(--line); background: var(--surface); }
@@ -335,6 +338,8 @@
   </div>
 </header>
 
+<div class="presence" id="presence" role="status" hidden><div class="wrap" id="presence-text"></div></div>
+
 <nav class="steps" aria-label="Tutorial steps">
   <ol class="wrap" id="stepbar"></ol>
 </nav>
@@ -381,6 +386,12 @@
   const CONSENT_POLL_MS = 3000;
   const CONNECT_POLL_MS = 4000;
   const CONNECT_POLLS = 75;
+  // On a page several people share: how often to look for others, how
+  // recently another browser was used to say so, and how often at most to
+  // tell the agent the reader did something.
+  const PRESENCE_POLL_MS = 30000;
+  const PRESENCE_RECENT_S = 15 * 60;
+  const ACTIVE_EVERY_MS = 30000;
   // Long enough to see that a check ran, even when it answers at once.
   const CHECK_MIN_MS = 600;
   const CATEGORIES = ["Travel", "Lodging", "Meals", "Office", "Other"];
@@ -400,6 +411,9 @@
   // Why the last read of the agent's page failed, until one succeeds again.
   let setupError = null;
   let me = { signed_in: false };
+  // Who else is using the page, when it's shared: {enabled, others}. Null until known.
+  let presence = null;
+  let activeSent = 0;
   let step = initialStep();
   const done = new Set(load(DONE_KEY, []).filter((key) => !LIVE_STEPS.includes(key)));
   // Checks the reader ran: {pending} while asking, {checked} after.
@@ -609,6 +623,33 @@
       <ul class="steps-done">${steps.map(([label, r]) => `<li>${mark(r)} ${label}: ${esc(r.detail)}</li>`).join("")}</ul></div>`;
   }
 
+  // The reader did something: for others sharing the page to see.
+  function reportActive() {
+    if (presence?.enabled === false || Date.now() - activeSent < ACTIVE_EVERY_MS) return;
+    activeSent = Date.now();
+    api("/api/active", {}).then((r) => { if (r.enabled === false) presence = { enabled: false }; });
+  }
+
+  async function loadPresence() {
+    const r = await api("/api/presence");
+    if (r.enabled === false) presence = { enabled: false };
+    else if (Array.isArray(r.others)) presence = r;
+    renderPresence();
+  }
+
+  function renderPresence() {
+    const recent = (presence?.others || []).filter((o) => o.ago <= PRESENCE_RECENT_S);
+    const banner = document.getElementById("presence");
+    banner.hidden = recent.length === 0;
+    if (!recent.length) return;
+    const minutes = Math.floor(Math.min(...recent.map((o) => o.ago)) / 60);
+    const when = minutes < 1 ? "just now" : `${minutes} min ago`;
+    const names = [...new Set(recent.map((o) => o.name).filter(Boolean))];
+    const who = recent.length === 1 ? "Another browser is" : `${recent.length} other browsers are`;
+    setHtml(document.getElementById("presence-text"), `⚠ ${who} using this tutorial, last active ${when}` +
+      (names.length ? ` (signed in to the assistant as ${names.map(esc).join(", ")})` : "") + ".");
+  }
+
   async function startOver() {
     if (!confirm("Start over?\n\nThis unregisters the agent in Hush, makes " + appName() + " anew on the gateway " +
         "(no assignments, default tool policies), resets the Expenses service, and signs everyone out of the assistant.")) return;
@@ -633,7 +674,7 @@
     described.clear();
     howtoOpen = false;
     save(HOWTO_KEY, false);
-    await loadSetup();
+    await Promise.all([loadSetup(), loadPresence()]);
     button.disabled = false;
     button.textContent = "Start over";
     show(stepOf("welcome"));
@@ -1325,6 +1366,8 @@
       return;
     }
     const target = event.target.closest("button");
+    // Starting over forgets who was there: telling the agent at the same time would race it.
+    if (event.target.closest("button, a, summary") && target?.dataset.startOver === undefined) reportActive();
     if (!target) return;
     if (target.dataset.copy !== undefined) {
       try { await navigator.clipboard.writeText(target.dataset.copy); target.textContent = "Copied"; }
@@ -1360,6 +1403,7 @@
   document.addEventListener("submit", (event) => {
     if (event.target.id !== "add-form") return;
     event.preventDefault();
+    reportActive();
     appSubmit({
       description: document.getElementById("x-description").value,
       amount: document.getElementById("x-amount").value,
@@ -1429,6 +1473,11 @@
         || (key === "agent" && !registered()) || (key === "access" && !assigned())
         || key === "killswitch" || (key === "recap" && agentDisabled());
     };
+    // Until the agent says it's off: a first look that failed tries again.
+    const lookForOthers = () => { if (!document.hidden && presence?.enabled !== false) loadPresence(); };
+    loadPresence();
+    setInterval(lookForOthers, PRESENCE_POLL_MS);
+    document.addEventListener("visibilitychange", lookForOthers);
     setInterval(async () => {
       if (document.hidden || !waiting()) return;
       await loadSetup();

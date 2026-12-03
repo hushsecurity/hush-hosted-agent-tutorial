@@ -46,12 +46,14 @@ test: venv
 	@$(VENV)/bin/python -m pytest -q
 
 # Checks the chart, both with a quick tunnel and with Expenses' own address,
-# and that it asks for an API key.
+# that it asks for an API key, and that presence is off unless asked for.
 .PHONY: lint
 lint: check-version check-registry
 	@helm lint --quiet --strict $(CHART_DIR) --set $(CHART_SAMPLE)
 	@helm lint --quiet --strict $(CHART_DIR) --set $(CHART_SAMPLE),expenses.url=https://expenses.example.com
 	@helm template $(CHART_DIR) --set $(CHART_SAMPLE),hush.apiKey.secret= 2>&1 | grep -q "Set hush.apiKey"
+	@out=$$(helm template $(CHART_DIR) --set $(CHART_SAMPLE)) && ! echo "$$out" | grep -q AGENT_PRESENCE
+	@helm template $(CHART_DIR) --set $(CHART_SAMPLE),agent.presence.enabled=true | grep -A1 AGENT_PRESENCE | grep -q '"true"'
 
 .PHONY: build
 build:
