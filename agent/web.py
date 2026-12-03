@@ -2,7 +2,9 @@
 
 Each browser gets its own session (a cookie) once it starts signing in,
 holding its own sign-in: the agent acts for whoever is signed in in the
-browser that asks.
+browser that asks. On a page several people share, a browser also gets one
+once the reader does something on the page, for the others to see that
+someone is there.
 
 The tutorial page drives it all through the agent's API, from the browser:
 the session cookie comes along by itself.
@@ -16,6 +18,7 @@ import logging
 import math
 import pathlib
 import secrets
+import time
 from urllib.parse import urlencode, urlsplit
 
 from starlette.applications import Starlette
@@ -32,6 +35,15 @@ from agent.tutorial import ExpensesSide, pair_with_log, workload
 log = logging.getLogger("agent")
 
 SESSION_COOKIE = "agent_session"
+
+# On a page several people share: how long a browser counts as there after
+# the reader last did something on it.
+PRESENCE_KEPT = 60 * 60
+
+
+def now() -> float:
+    return time.monotonic()
+
 
 PAGE = (pathlib.Path(__file__).parent / "page.html").read_text()
 
@@ -53,7 +65,8 @@ class WithoutQueries(logging.Filter):
 
 class Sessions(BaseHTTPMiddleware):
     """Finds the browser's session by its cookie. A browser without one gets a
-    new session, kept (and the cookie set) only once it starts signing in."""
+    new session, kept (and the cookie set) only once it starts signing in, or
+    once the reader does something on a page several people share."""
 
     def __init__(self, app, secure: bool, sessions: dict[str, Session]):
         super().__init__(app)
@@ -69,9 +82,10 @@ class Sessions(BaseHTTPMiddleware):
         request.state.session_id = session_id
         request.state.session = session
         response = await call_next(request)
-        if new and (session.pending or session.user):
-            session_id = secrets.token_urlsafe(32)
+        if session.pending or session.user:
             session.forgotten = False
+        if new and (session.pending or session.user or session.active is not None):
+            session_id = secrets.token_urlsafe(32)
             self.sessions[session_id] = session
             # Lax: the cookie comes along when Hush sends the browser back to /callback.
             response.set_cookie(SESSION_COOKIE, session_id, httponly=True, samesite="lax", secure=self.secure)
@@ -174,9 +188,25 @@ def from_the_page(request: Request, agent_url: str) -> bool:
     return json_sent and host in hosts and (origin is None or origin == f"{page.scheme}://{host}")
 
 
+def first_name(claims: dict) -> str | None:
+    """What others on a shared page see of whoever is signed in: a first name
+    only, never their email."""
+    given = claims.get("given_name")
+    if isinstance(given, str) and given.strip():
+        return given.strip()
+    name = claims.get("name")
+    words = name.split() if isinstance(name, str) else []
+    return words[0] if words else None
+
+
 def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: ExpensesSide,
            release: str | None, chart_version: str | None, agent_url: str,
-           sessions: dict[str, Session]) -> list[Route]:
+           sessions: dict[str, Session], presence: bool = False) -> list[Route]:
+    def acted(request: Request) -> None:
+        """The reader did something on the page, for the others sharing it."""
+        if presence:
+            request.state.session.active = now()
+
     async def index(request: Request) -> HTMLResponse:
         return HTMLResponse(PAGE, headers={"Cache-Control": "no-store"})
 
@@ -217,6 +247,8 @@ def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: 
         return JSONResponse({"ok": True})
 
     async def sign_in(request: Request):
+        # The browser goes to Hush: the page can't tell this itself.
+        acted(request)
         try:
             return RedirectResponse(await identity.sign_in_url(request.state.session))
         except HushRefused as e:
@@ -231,6 +263,7 @@ def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: 
         except HushRefused as e:
             return back_to_page(e)
         session = request.state.session
+        acted(request)
         session.activity = Activity()
         record_sign_in(session.activity, session.user.claims.get("email"))
         return RedirectResponse("/")
@@ -275,6 +308,32 @@ def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: 
         response = JSONResponse({"steps": steps})
         response.delete_cookie(SESSION_COOKIE)
         return response
+
+    async def active(request: Request) -> JSONResponse:
+        """The page says the reader did something on it."""
+        if not from_the_page(request, agent_url):
+            return JSONResponse({"ok": False, "message": "only the tutorial's page says this"}, status_code=403)
+        acted(request)
+        return JSONResponse({"enabled": presence})
+
+    async def others(request: Request) -> JSONResponse:
+        """The other browsers on a shared page the reader did something on
+        lately, most recent first: how many seconds ago, and the first name
+        each is signed in to the assistant as. Never this browser itself."""
+        if not presence:
+            return JSONResponse({"enabled": False})
+        at = now()
+        # Browsers no one is signed in on, gone quiet, are forgotten.
+        for session_id, session in list(sessions.items()):
+            quiet = session.active is not None and at - session.active > PRESENCE_KEPT
+            if quiet and session.user is None and not session.pending:
+                del sessions[session_id]
+        mine = request.state.session
+        found = sorted((s for s in sessions.values()
+                        if s is not mine and s.active is not None and at - s.active <= PRESENCE_KEPT),
+                       key=lambda s: -s.active)
+        return JSONResponse({"enabled": True, "others": [
+            {"ago": int(at - s.active), "name": first_name(s.user.claims) if s.user else None} for s in found]})
 
     async def activity(request: Request) -> JSONResponse:
         """What the agent did for this browser's user, oldest first, each call
@@ -326,6 +385,8 @@ def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: 
         Route("/api/signout", sign_out, methods=["POST"]),
         Route("/api/activity", activity),
         Route("/api/start-over", start_over, methods=["POST"]),
+        Route("/api/active", active, methods=["POST"]),
+        Route("/api/presence", others),
         Route("/api/expenses/list", list_expenses, methods=["POST"]),
         Route("/api/expenses/submit", submit_expense, methods=["POST"]),
         Route("/api/expenses/delete", delete_expense, methods=["POST"]),
@@ -339,15 +400,19 @@ async def bad_input(request: Request, e: BadInput) -> JSONResponse:
 
 def build(identity: Identity, expenses: ExpensesThroughGateway, agent_url: str,
           expenses_side: ExpensesSide | None = None, release: str | None = None,
-          chart_version: str | None = None, basic_auth: tuple[str, str] | None = None) -> Starlette:
+          chart_version: str | None = None, basic_auth: tuple[str, str] | None = None,
+          presence: bool = False) -> Starlette:
     """`agent_url` is where browsers reach the agent. `expenses_side` reads
     what Expenses saw, for the page. `release` and `chart_version` are the
     tutorial's Helm release and chart version, for the page's commands.
-    `basic_auth`, a username and password, is asked for before anything else."""
+    `basic_auth`, a username and password, is asked for before anything else.
+    `presence`, for a page several people share, lets each see that others
+    are there."""
     agent_url = agent_url.rstrip("/")
     expenses_side = expenses_side or ExpensesSide(identity.http, None)
     sessions: dict[str, Session] = {}
     middleware = [Middleware(BasicAuth, *basic_auth)] if basic_auth else []
     middleware.append(Middleware(Sessions, secure=agent_url.startswith("https://"), sessions=sessions))
-    return Starlette(routes=routes(identity, expenses, expenses_side, release, chart_version, agent_url, sessions),
+    return Starlette(routes=routes(identity, expenses, expenses_side, release, chart_version, agent_url, sessions,
+                                   presence),
                      middleware=middleware, exception_handlers={BadInput: bad_input})

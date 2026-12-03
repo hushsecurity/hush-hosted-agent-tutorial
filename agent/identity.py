@@ -105,6 +105,10 @@ class Session:
     # The browser named a session the agent doesn't have: it restarted (it
     # keeps sessions in memory only), or the tutorial started over.
     forgotten: bool = False
+    # When the reader last did something on the page (time.monotonic()), for
+    # others on a shared page to see: None until then, and always when that's
+    # off. Only what the reader does counts, never the page's own polling.
+    active: float | None = None
     # Replaced, never cleared, with each sign-in and sign-out: a call still
     # running then records into the activity it began in.
     activity: Activity = dataclasses.field(default_factory=Activity)

@@ -253,3 +253,128 @@ def test_the_access_log_leaves_out_the_sign_in_code():
     assert web.WithoutQueries().filter(record)
     line = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False).format(record)
     assert line == '127.0.0.1:5000 - "GET /callback HTTP/1.1" 307 Temporary Redirect'
+
+
+def shared_page(hush: FakeHush, tmp_path, presence: bool = True) -> httpx2.ASGITransport:
+    identity = identity_for(hush, tmp_path)
+    return httpx2.ASGITransport(app=web.build(identity, ExpensesThroughGateway(identity, "custom-expenses"), AGENT_URL,
+                                              presence=presence))
+
+
+def browser(transport: httpx2.ASGITransport) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(transport=transport, base_url=AGENT_URL)
+
+
+async def others_seen_by(client: httpx2.AsyncClient) -> list[dict]:
+    return (await client.get("/api/presence")).json()["others"]
+
+
+async def test_presence_is_off_unless_asked_for(tmp_path):
+    page = shared_page(FakeHush(), tmp_path, presence=False)
+    reader, other = browser(page), browser(page)
+    resp = await reader.post("/api/active", json={})
+    assert resp.json() == {"enabled": False}
+    assert "set-cookie" not in resp.headers
+    await sign_in_with(reader)
+    assert (await other.get("/api/presence")).json() == {"enabled": False}
+
+
+async def test_a_browser_the_reader_acts_in_is_seen_by_the_others_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "now", lambda: 1000.0)
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    assert await others_seen_by(other) == []
+
+    resp = await reader.post("/api/active", json={})
+    assert resp.json() == {"enabled": True}
+    assert "set-cookie" in resp.headers
+    monkeypatch.setattr(web, "now", lambda: 1090.0)
+    assert await others_seen_by(other) == [{"ago": 90, "name": None}]
+    assert await others_seen_by(reader) == []
+
+
+async def test_only_what_the_reader_does_counts_not_the_page_polling(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(web, "now", lambda: clock[0])
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await sign_in_with(reader)
+    clock[0] = 1600.0
+    for path in ("/", "/api/me", "/api/activity", "/api/presence"):
+        await reader.get(path)
+    assert await others_seen_by(other) == [{"ago": 600, "name": None}]
+
+    await reader.post("/api/active", json={})
+    assert await others_seen_by(other) == [{"ago": 0, "name": None}]
+
+
+async def test_others_are_named_by_their_first_name_most_recent_first(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(web, "now", lambda: clock[0])
+    page = shared_page(FakeHush(user_claims={"name": "Dana Levi"}), tmp_path)
+    dana, quiet, other = browser(page), browser(page), browser(page)
+    await sign_in_with(dana)
+    clock[0] = 1100.0
+    await quiet.post("/api/active", json={})
+    clock[0] = 1200.0
+    seen = (await other.get("/api/presence")).text
+    assert "@" not in seen
+    assert await others_seen_by(other) == [{"ago": 100, "name": None}, {"ago": 200, "name": "Dana"}]
+
+
+@pytest.mark.parametrize("claims, expected", [
+    ({"given_name": "Dana", "name": "Dana Levi"}, "Dana"),
+    ({"name": " Dana  Levi "}, "Dana"),
+    ({"given_name": " ", "name": "Dana"}, "Dana"),
+    ({"email": "dana@example.com"}, None),
+    ({"name": 7}, None),
+])
+def test_a_first_name_never_an_email(claims, expected):
+    assert web.first_name(claims) == expected
+
+
+async def test_a_browser_quiet_for_an_hour_is_no_longer_seen(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(web, "now", lambda: clock[0])
+    page = shared_page(FakeHush(), tmp_path)
+    reader, signed_in, other = browser(page), browser(page), browser(page)
+    await reader.post("/api/active", json={})
+    await sign_in_with(signed_in)
+    clock[0] = 1000.0 + web.PRESENCE_KEPT
+    assert len(await others_seen_by(other)) == 2
+    clock[0] += 1
+    assert await others_seen_by(other) == []
+    # Signed in, the browser keeps its session, and is seen again once it acts.
+    assert (await signed_in.get("/api/me")).json()["signed_in"]
+    await signed_in.post("/api/active", json={})
+    assert len(await others_seen_by(other)) == 1
+
+
+async def test_only_the_page_says_the_reader_acted(tmp_path):
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    resp = await reader.post("/api/active", content="{}", headers={"content-type": "text/plain"})
+    assert resp.status_code == 403
+    resp = await reader.post("/api/active", json={}, headers={"origin": "https://elsewhere.example.com"})
+    assert resp.status_code == 403
+    assert await others_seen_by(other) == []
+
+
+async def test_acting_after_a_restart_still_tells_to_sign_in_again(tmp_path):
+    page = shared_page(FakeHush(), tmp_path)
+    reader = httpx2.AsyncClient(transport=page, base_url=AGENT_URL, cookies={web.SESSION_COOKIE: "from-before-a-restart"})
+    await reader.post("/api/active", json={})
+    assert "sign in again" in (await reader.post("/api/expenses/list")).json()["message"]
+    await sign_in_with(reader)
+    await reader.post("/api/signout")
+    assert (await reader.post("/api/expenses/list")).json()["message"] == "sign in first"
+
+
+async def test_starting_over_forgets_who_was_there(tmp_path):
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await sign_in_with(reader)
+    await other.post("/api/active", json={})
+    assert (await other.post("/api/start-over", json={})).status_code == 200
+    assert await others_seen_by(other) == []
+    assert await others_seen_by(reader) == []

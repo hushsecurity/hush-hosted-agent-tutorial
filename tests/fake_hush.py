@@ -38,8 +38,10 @@ def disabled_answer() -> JSONResponse:
 
 class FakeHush:
     def __init__(self, user_email: str = "dana@example.com", user_ttl: int = 300,
-                 registered: bool | Callable[[], bool] = True, disabled: bool = False):
+                 registered: bool | Callable[[], bool] = True, disabled: bool = False,
+                 user_claims: dict | None = None):
         self.registered = registered
+        self.user_claims = user_claims or {}
         self.disabled = disabled
         self.user_email = user_email
         self.user_ttl = user_ttl
@@ -63,7 +65,8 @@ class FakeHush:
         async def token(request: Request):
             form = dict(await request.form())
             self.requests.append(form)
-            user = {"sub": "user-1", "email": self.user_email, "exp": int(time.time()) + self.user_ttl}
+            user = {"sub": "user-1", "email": self.user_email, "exp": int(time.time()) + self.user_ttl,
+                    **self.user_claims}
             grant = form["grant_type"]
             if grant == "client_credentials":
                 registered = self.registered() if callable(self.registered) else self.registered

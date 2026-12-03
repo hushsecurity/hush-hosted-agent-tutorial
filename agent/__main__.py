@@ -12,6 +12,7 @@ HELM_RELEASE       The tutorial's Helm release, for the page's commands
 CHART_VERSION      The tutorial's chart version, for the page's upgrade command
 BASIC_AUTH_USERNAME, BASIC_AUTH_PASSWORD
                    Set both for the page to ask for them
+AGENT_PRESENCE     "true" for a page several people share: each sees that others are there
 """
 
 import logging
@@ -63,7 +64,8 @@ def main() -> None:
     expenses = ExpensesThroughGateway(identity, os.getenv("EXPENSES_APP", "custom-expenses"))
     expenses_side = ExpensesSide(http, os.getenv("EXPENSES_INTERNAL"), os.getenv("SETUP_INTERNAL"))
     config = uvicorn.Config(web.build(identity, expenses, agent_url, expenses_side, os.getenv("HELM_RELEASE"),
-                                      os.getenv("CHART_VERSION"), basic_auth),
+                                      os.getenv("CHART_VERSION"), basic_auth,
+                                      presence=os.getenv("AGENT_PRESENCE") == "true"),
                             host="0.0.0.0", port=PORT)
     # After the Config: it sets up uvicorn's loggers.
     logging.getLogger("uvicorn.access").addFilter(web.WithoutQueries())
