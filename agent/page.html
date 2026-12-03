@@ -386,12 +386,17 @@
   const CONSENT_POLL_MS = 3000;
   const CONNECT_POLL_MS = 4000;
   const CONNECT_POLLS = 75;
-  // On a page several people share: how often to look for others, how
-  // recently another browser was used to say so, and how often at most to
-  // tell the agent the reader did something.
+  // On a page several people share: how often to look for others (and tell
+  // the agent this page is still open), how recently another browser was
+  // used to say so, and how often at most to tell the agent the reader did
+  // something.
   const PRESENCE_POLL_MS = 30000;
   const PRESENCE_RECENT_S = 15 * 60;
   const ACTIVE_EVERY_MS = 30000;
+  // This page, among the browser's tabs on the tutorial: closing or reloading
+  // it leaves the others seen as open.
+  const PAGE_ID = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const PAGE_HEADERS = { "X-Tutorial-Page": PAGE_ID };
   // Long enough to see that a check ran, even when it answers at once.
   const CHECK_MIN_MS = 600;
   const CATEGORIES = ["Travel", "Lodging", "Meals", "Office", "Other"];
@@ -505,7 +510,8 @@
   const money = (amount) => Number(amount).toFixed(2);
 
   async function api(path, body) {
-    const options = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    const options = body === undefined ? { headers: PAGE_HEADERS }
+      : { method: "POST", headers: { ...PAGE_HEADERS, "Content-Type": "application/json" }, body: JSON.stringify(body) };
     try {
       const response = await fetch(path, options);
       const reply = await response.json().catch(() => ({}));
@@ -1498,10 +1504,21 @@
         || key === "killswitch" || (key === "recap" && agentDisabled());
     };
     // Until the agent says it's off: a first look that failed tries again.
-    const lookForOthers = () => { if (!document.hidden && presence?.enabled !== false) loadPresence(); };
+    // Looking is also how the page tells the agent it's still open, so it
+    // goes on in a background tab, where the reader may be in the Hush UI.
+    const lookForOthers = () => { if (presence?.enabled !== false) loadPresence(); };
     loadPresence();
     setInterval(lookForOthers, PRESENCE_POLL_MS);
-    document.addEventListener("visibilitychange", lookForOthers);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) lookForOthers(); });
+    // Closing, or leaving for another page: others needn't wait to see it go.
+    window.addEventListener("pagehide", () => {
+      if (presence?.enabled === false) return;
+      fetch("/api/gone", { method: "POST", keepalive: true, headers: { ...PAGE_HEADERS, "Content-Type": "application/json" },
+        body: "{}" })
+        .catch(() => {});
+    });
+    // Back from the browser's back-forward cache, the page is open again.
+    window.addEventListener("pageshow", (event) => { if (event.persisted) lookForOthers(); });
     setInterval(async () => {
       if (document.hidden || !waiting()) return;
       await loadSetup();

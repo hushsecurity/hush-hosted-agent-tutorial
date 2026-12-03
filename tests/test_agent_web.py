@@ -8,6 +8,7 @@ from uvicorn.logging import AccessFormatter
 from agent import web
 from agent.__main__ import basic_auth_from
 from agent.gateway import ExpensesThroughGateway, Outcome
+from agent.identity import Session
 from tests.fake_hush import FakeHush
 from tests.test_agent_identity import identity_for
 
@@ -317,6 +318,7 @@ async def test_others_are_named_by_their_first_name_most_recent_first(tmp_path, 
     clock[0] = 1100.0
     await quiet.post("/api/active", json={})
     clock[0] = 1200.0
+    await dana.get("/api/presence")
     seen = (await other.get("/api/presence")).text
     assert "@" not in seen
     assert await others_seen_by(other) == [{"ago": 100, "name": None}, {"ago": 200, "name": "Dana"}]
@@ -340,9 +342,13 @@ async def test_a_browser_quiet_for_an_hour_is_no_longer_seen(tmp_path, monkeypat
     reader, signed_in, other = browser(page), browser(page), browser(page)
     await reader.post("/api/active", json={})
     await sign_in_with(signed_in)
+    # Their pages stay open, checking in.
     clock[0] = 1000.0 + web.PRESENCE_KEPT
+    await reader.get("/api/presence")
+    await signed_in.get("/api/presence")
     assert len(await others_seen_by(other)) == 2
     clock[0] += 1
+    await signed_in.get("/api/presence")
     assert await others_seen_by(other) == []
     # Signed in, the browser keeps its session, and is seen again once it acts.
     assert (await signed_in.get("/api/me")).json()["signed_in"]
@@ -378,3 +384,93 @@ async def test_starting_over_forgets_who_was_there(tmp_path):
     assert (await other.post("/api/start-over", json={})).status_code == 200
     assert await others_seen_by(other) == []
     assert await others_seen_by(reader) == []
+
+
+async def test_a_browser_whose_page_closed_is_no_longer_seen(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "now", lambda: 1000.0)
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await reader.post("/api/active", json={})
+    assert len(await others_seen_by(other)) == 1
+    assert (await reader.post("/api/gone", json={})).json() == {"ok": True}
+    assert await others_seen_by(other) == []
+    # Open again, the page checks in, and the browser is seen as it was.
+    await reader.get("/api/presence")
+    assert await others_seen_by(other) == [{"ago": 0, "name": None}]
+
+
+async def test_a_page_that_stops_checking_in_is_taken_for_closed(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(web, "now", lambda: clock[0])
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await reader.post("/api/active", json={})
+    clock[0] += web.PRESENCE_OPEN
+    assert len(await others_seen_by(other)) == 1
+    clock[0] += 1
+    assert await others_seen_by(other) == []
+
+
+async def test_checking_in_keeps_a_quiet_page_seen_but_is_not_acting(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(web, "now", lambda: clock[0])
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await reader.post("/api/active", json={})
+    for _ in range(5):
+        clock[0] += 120
+        await reader.get("/api/presence")
+    assert await others_seen_by(other) == [{"ago": 600, "name": None}]
+
+
+async def test_checking_in_alone_makes_no_session(tmp_path):
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    resp = await reader.get("/api/presence")
+    assert "set-cookie" not in resp.headers
+    assert "set-cookie" not in (await reader.post("/api/gone", json={})).headers
+    assert await others_seen_by(other) == []
+
+
+async def test_only_the_page_says_it_closed(tmp_path):
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await reader.post("/api/active", json={})
+    resp = await reader.post("/api/gone", content="{}", headers={"content-type": "text/plain"})
+    assert resp.status_code == 403
+    assert len(await others_seen_by(other)) == 1
+
+
+def page_id(name: str) -> dict:
+    return {web.PAGE_HEADER: name}
+
+
+async def test_closing_one_of_a_browsers_pages_leaves_it_seen(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "now", lambda: 1000.0)
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await reader.post("/api/active", json={}, headers=page_id("tab-1"))
+    await reader.get("/api/presence", headers=page_id("tab-2"))
+    await reader.post("/api/gone", json={}, headers=page_id("tab-1"))
+    assert len(await others_seen_by(other)) == 1
+    await reader.post("/api/gone", json={}, headers=page_id("tab-2"))
+    assert await others_seen_by(other) == []
+
+
+async def test_a_reloaded_page_stays_seen_whichever_arrives_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "now", lambda: 1000.0)
+    page = shared_page(FakeHush(), tmp_path)
+    reader, other = browser(page), browser(page)
+    await reader.post("/api/active", json={}, headers=page_id("before"))
+    # The new page checks in before the old one's goodbye arrives.
+    await reader.get("/api/presence", headers=page_id("after"))
+    await reader.post("/api/gone", json={}, headers=page_id("before"))
+    assert len(await others_seen_by(other)) == 1
+
+
+def test_pages_that_stopped_checking_in_are_dropped():
+    session = Session()
+    for at, tab in ((1000.0, "tab-1"), (1001.0, "tab-2"), (1100.0, "tab-3")):
+        web.checked_in(session, tab, at)
+    web.checked_in(session, "tab-3", 1001.0 + web.PRESENCE_OPEN + 1)
+    assert list(session.pages) == ["tab-3"]

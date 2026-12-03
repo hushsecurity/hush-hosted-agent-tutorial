@@ -37,8 +37,13 @@ log = logging.getLogger("agent")
 SESSION_COOKIE = "agent_session"
 
 # On a page several people share: how long a browser counts as there after
-# the reader last did something on it.
+# the reader last did something on it, and how long after its page last
+# checked in, as it does while open: background tabs check in less often.
 PRESENCE_KEPT = 60 * 60
+PRESENCE_OPEN = 3 * 60
+# The header a page names itself in, so that closing one of a browser's pages
+# (or reloading it) leaves the others open.
+PAGE_HEADER = "x-tutorial-page"
 
 
 def now() -> float:
@@ -188,6 +193,19 @@ def from_the_page(request: Request, agent_url: str) -> bool:
     return json_sent and host in hosts and (origin is None or origin == f"{page.scheme}://{host}")
 
 
+def page_of(request: Request) -> str:
+    """Which of the browser's pages sent a request: one that doesn't say is
+    taken for a single page of its own."""
+    page = request.headers.get(PAGE_HEADER, "")
+    return page if len(page) <= 64 else ""
+
+
+def checked_in(session: Session, page: str, at: float) -> None:
+    """The page is open, at `at`; pages that stopped checking in are dropped."""
+    session.pages = {p: t for p, t in session.pages.items() if at - t <= PRESENCE_OPEN}
+    session.pages[page] = at
+
+
 def first_name(claims: dict) -> str | None:
     """What others on a shared page see of whoever is signed in: a first name
     only, never their email."""
@@ -205,7 +223,9 @@ def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: 
     def acted(request: Request) -> None:
         """The reader did something on the page, for the others sharing it."""
         if presence:
-            request.state.session.active = now()
+            at = now()
+            request.state.session.active = at
+            checked_in(request.state.session, page_of(request), at)
 
     async def index(request: Request) -> HTMLResponse:
         return HTMLResponse(PAGE, headers={"Cache-Control": "no-store"})
@@ -316,21 +336,32 @@ def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: 
         acted(request)
         return JSONResponse({"enabled": presence})
 
+    async def gone(request: Request) -> JSONResponse:
+        """The page says it's closing."""
+        if not from_the_page(request, agent_url):
+            return JSONResponse({"ok": False, "message": "only the tutorial's page says this"}, status_code=403)
+        request.state.session.pages.pop(page_of(request), None)
+        return JSONResponse({"ok": True})
+
     async def others(request: Request) -> JSONResponse:
-        """The other browsers on a shared page the reader did something on
-        lately, most recent first: how many seconds ago, and the first name
-        each is signed in to the assistant as. Never this browser itself."""
+        """The other browsers on a shared page, still open, the reader did
+        something on lately, most recent first: how many seconds ago, and the
+        first name each is signed in to the assistant as. Never this browser
+        itself. Asking is how the page checks in."""
         if not presence:
             return JSONResponse({"enabled": False})
         at = now()
+        mine = request.state.session
+        if request.state.session_id is not None:
+            checked_in(mine, page_of(request), at)
         # Browsers no one is signed in on, gone quiet, are forgotten.
         for session_id, session in list(sessions.items()):
             quiet = session.active is not None and at - session.active > PRESENCE_KEPT
             if quiet and session.user is None and not session.pending:
                 del sessions[session_id]
-        mine = request.state.session
         found = sorted((s for s in sessions.values()
-                        if s is not mine and s.active is not None and at - s.active <= PRESENCE_KEPT),
+                        if s is not mine and s.active is not None and at - s.active <= PRESENCE_KEPT
+                        and any(at - t <= PRESENCE_OPEN for t in s.pages.values())),
                        key=lambda s: -s.active)
         return JSONResponse({"enabled": True, "others": [
             {"ago": int(at - s.active), "name": first_name(s.user.claims) if s.user else None} for s in found]})
@@ -386,6 +417,7 @@ def routes(identity: Identity, expenses: ExpensesThroughGateway, expenses_side: 
         Route("/api/activity", activity),
         Route("/api/start-over", start_over, methods=["POST"]),
         Route("/api/active", active, methods=["POST"]),
+        Route("/api/gone", gone, methods=["POST"]),
         Route("/api/presence", others),
         Route("/api/expenses/list", list_expenses, methods=["POST"]),
         Route("/api/expenses/submit", submit_expense, methods=["POST"]),

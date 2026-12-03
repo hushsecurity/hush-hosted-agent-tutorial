@@ -109,6 +109,10 @@ class Session:
     # others on a shared page to see: None until then, and always when that's
     # off. Only what the reader does counts, never the page's own polling.
     active: float | None = None
+    # On a shared page: the browser's pages (tabs) open on it, each by its id,
+    # with when it last checked in. A page checks in while open and says when
+    # it closes; the browser is open while any of its pages is.
+    pages: dict[str, float] = dataclasses.field(default_factory=dict)
     # Replaced, never cleared, with each sign-in and sign-out: a call still
     # running then records into the activity it began in.
     activity: Activity = dataclasses.field(default_factory=Activity)
