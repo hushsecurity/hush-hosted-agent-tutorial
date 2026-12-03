@@ -637,22 +637,46 @@
     renderPresence();
   }
 
+  // Of other browsers: when the latest was active, and whom they're signed
+  // in to the assistant as, if anyone.
+  function othersSeen(others) {
+    const minutes = Math.floor(Math.min(...others.map((o) => o.ago)) / 60);
+    const names = [...new Set(others.map((o) => o.name).filter(Boolean))];
+    return { when: minutes < 1 ? "just now" : `${minutes} min ago`,
+      as: names.length ? ` (signed in to the assistant as ${names.join(", ")})` : "" };
+  }
+
   function renderPresence() {
     const recent = (presence?.others || []).filter((o) => o.ago <= PRESENCE_RECENT_S);
     const banner = document.getElementById("presence");
     banner.hidden = recent.length === 0;
     if (!recent.length) return;
-    const minutes = Math.floor(Math.min(...recent.map((o) => o.ago)) / 60);
-    const when = minutes < 1 ? "just now" : `${minutes} min ago`;
-    const names = [...new Set(recent.map((o) => o.name).filter(Boolean))];
+    const { when, as } = othersSeen(recent);
     const who = recent.length === 1 ? "Another browser is" : `${recent.length} other browsers are`;
-    setHtml(document.getElementById("presence-text"), `⚠ ${who} using this tutorial, last active ${when}` +
-      (names.length ? ` (signed in to the assistant as ${names.map(esc).join(", ")})` : "") + ".");
+    setHtml(document.getElementById("presence-text"), esc(`⚠ ${who} using this tutorial, last active ${when}${as}.`));
   }
 
+  // For starting over: everyone else active in the last hour, as the agent tells it now.
+  async function othersToWarn() {
+    if (presence?.enabled === false) return "";
+    await loadPresence();
+    const others = presence?.others || [];
+    if (!others.length) return "";
+    const { when, as } = othersSeen(others);
+    const who = others.length === 1 ? `Another browser was active ${when}`
+      : `${others.length} other browsers were active in the last hour, the latest ${when}`;
+    return `\n\n${who}${as}: starting over resets the tutorial for whoever is using ${others.length === 1 ? "it" : "them"} too.`;
+  }
+
+  let askingToStartOver = false;
   async function startOver() {
+    // Looking for others takes a moment: a second click meanwhile asks nothing more.
+    if (askingToStartOver) return;
+    askingToStartOver = true;
+    const warning = await othersToWarn().finally(() => { askingToStartOver = false; });
     if (!confirm("Start over?\n\nThis unregisters the agent in Hush, makes " + appName() + " anew on the gateway " +
-        "(no assignments, default tool policies), resets the Expenses service, and signs everyone out of the assistant.")) return;
+        "(no assignments, default tool policies), resets the Expenses service, and signs everyone out of the assistant." +
+        warning)) return;
     const button = document.getElementById("start-over");
     button.disabled = true;
     button.textContent = "Starting over…";
